@@ -16,6 +16,8 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.Icon;
+import android.media.AudioAttributes;
+import android.media.RingtoneManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -23,6 +25,7 @@ import android.os.HandlerThread;
 import android.os.Parcelable;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
+import android.telecom.TelecomManager;
 import android.text.Html;
 import android.util.Log;
 
@@ -67,7 +70,7 @@ public class Listener extends NotificationListenerService {
         String pkg, app, title, text, conversation;
         PendingIntent open;
         Notification orig; // оригинал — берём из него иконки и кнопки («Ответить», «Прочитано»…)
-        boolean alerted, initial;
+        boolean alerted, initial, call;
     }
 
     private final Map<String, Info> infos = new LinkedHashMap<String, Info>(256, 0.75f, true) {
@@ -155,8 +158,17 @@ public class Listener extends NotificationListenerService {
         if (senderThread != null) senderThread.quitSafely();
     }
 
-    @Override public void onNotificationPosted(StatusBarNotification sbn) {
+    @Override public void onNotificationPosted(StatusBarNotification sbn, RankingMap rankingMap) {
+        try {
+            watchCall(sbn, rankingMap);
+        } catch (Exception e) {
+            Log.w(TAG, "call", e);
+        }
         handle(sbn, false);
+    }
+
+    @Override public void onNotificationPosted(StatusBarNotification sbn) {
+        onNotificationPosted(sbn, null);
     }
 
     private void handle(StatusBarNotification sbn, boolean initial) {
@@ -180,6 +192,7 @@ public class Listener extends NotificationListenerService {
                     + (info.text == null ? 0 : info.text.length()) + " chars");
             info.orig = sbn.getNotification();
             info.initial = initial;
+            info.call = Notification.CATEGORY_CALL.equals(info.orig.category);
             synchronized (infos) {
                 infos.put(sbn.getKey(), info);
             }
@@ -198,6 +211,7 @@ public class Listener extends NotificationListenerService {
     }
 
     @Override public void onNotificationRemoved(StatusBarNotification sbn, RankingMap rankingMap, int reason) {
+        stopRing(this, sbn.getKey()); // звонок приняли, отклонили или он кончился
         Info info;
         synchronized (infos) {
             info = infos.get(sbn.getKey());
@@ -247,6 +261,10 @@ public class Listener extends NotificationListenerService {
         }
         if (info == null) {
             Core.Journal.line("listener: verdict " + level + " for a notification no longer known");
+            return;
+        }
+        if (info.call) { // звонок не прячем и не дублируем: в Тишине он звонит сам (watchCall)
+            Core.Journal.line("listener: verdict " + level + " for a call in " + info.pkg + " — left as it is");
             return;
         }
         Core.Journal.line("listener: verdict " + level + " → " + info.pkg + " «" + info.title + "»"
@@ -538,31 +556,176 @@ public class Listener extends NotificationListenerService {
         List<Queue.Item> items = q.peek(BATCH);
         if (items.isEmpty()) return;
         try {
-            StringBuilder sb = new StringBuilder("{\"items\":[");
-            for (int i = 0; i < items.size(); i++) {
-                if (i > 0) sb.append(',');
-                sb.append(items.get(i).json);
-            }
-            sb.append("]}");
-            boolean focus = focus(this);
-            String resp = Net.postJson("/hook/phone" + (focus ? "?verdicts=1" : ""), sb.toString(), 30_000);
-            Core.Journal.line("listener: " + items.size() + " item(s) → " + resp);
+            send(items);
             q.delete(items);
-            JSONObject verdicts = focus ? new JSONObject(resp).optJSONObject("verdicts") : null;
-            if (verdicts != null) {
-                for (java.util.Iterator<String> it = verdicts.keys(); it.hasNext(); ) {
-                    String key = it.next();
-                    applyVerdict(key, verdicts.optString(key));
-                }
-            }
             retryDelay = 30_000;
             prefs(this).edit().putLong("last_sent", System.currentTimeMillis()).apply();
             if (items.size() == BATCH) sender.post(flushTask);
         } catch (Exception e) {
-            Log.w(TAG, "send failed, retry in " + retryDelay / 1000 + "s: " + e);
-            sender.postDelayed(flushTask, retryDelay);
-            retryDelay = Math.min(retryDelay * 2, 300_000);
+            if (Core.instance() == null) { // секретарь ещё поднимается — подождём его
+                Log.w(TAG, "send failed, retry in " + retryDelay / 1000 + "s: " + e);
+                sender.postDelayed(flushTask, retryDelay);
+                retryDelay = Math.min(retryDelay * 2, 300_000);
+                return;
+            }
+            // Секретарь в этом же приложении: сбой — это не связь, а что-то в самих уведомлениях, и повтор через
+            // минуту даст тот же сбой, задержав всё, что пришло после. По одному: что не проходит — в журнал и мимо.
+            Core.Journal.line("listener: " + items.size() + " item(s) failed: " + e + " — one by one");
+            for (Queue.Item item : items) {
+                try {
+                    send(java.util.Collections.singletonList(item));
+                } catch (Exception e1) {
+                    String from = ""; // в журнал — чьё уведомление, но не его текст
+                    try {
+                        from = new JSONObject(item.json).optString("package");
+                    } catch (Exception ignored) {
+                        from = "(не JSON)";
+                    }
+                    Core.Journal.line("listener: dropped a notification of " + from + " the secretary can't take: " + e1);
+                    applyFallback(item.json);
+                }
+            }
+            q.delete(items);
+            sender.post(flushTask);
         }
+    }
+
+    /** Пачка — секретарю; в Тишине — его решения по каждому уведомлению. */
+    private void send(List<Queue.Item> items) throws Exception {
+        StringBuilder sb = new StringBuilder("{\"items\":[");
+        for (int i = 0; i < items.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(items.get(i).json);
+        }
+        sb.append("]}");
+        boolean focus = focus(this);
+        long t0 = System.currentTimeMillis();
+        String resp = Net.postJson("/hook/phone" + (focus ? "?verdicts=1" : ""), sb.toString(), 30_000);
+        Core.Journal.line("listener: " + items.size() + " item(s) in " + (System.currentTimeMillis() - t0) + " ms → " + resp);
+        JSONObject verdicts = focus ? new JSONObject(resp).optJSONObject("verdicts") : null;
+        if (verdicts != null) {
+            for (java.util.Iterator<String> it = verdicts.keys(); it.hasNext(); ) {
+                String key = it.next();
+                applyVerdict(key, verdicts.optString(key));
+            }
+        }
+    }
+
+    /** Секретарь не смог разобрать уведомление, а в Тишине его прячет «Не беспокоить»: личное сообщение человека —
+     *  лучше показать, чем потерять (как и когда молчит нейросеть). */
+    private void applyFallback(String json) {
+        try {
+            JSONObject o = new JSONObject(json);
+            if (!focus(this) || o.has("type")) return;
+            JSONArray m = o.optJSONArray("messages");
+            if (m != null && m.length() > 0 && !o.optBoolean("is_group")) applyVerdict(o.optString("key"), "urgent");
+        } catch (Exception ignored) {
+            // не JSON — нечего показывать
+        }
+    }
+
+    // ---------------- звонки из мессенджеров в «Тишине» ----------------
+
+    static final String CH_CALLS = "calls", CALL_TAG = "call";
+    static final long RING_MS = 60_000;
+    /** Звонки, по которым уже звоним: мессенджер обновляет уведомление звонка, пока тот идёт, — звоним один раз. */
+    private static final java.util.Set<String> RINGING = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
+
+    /**
+     * Обычный звонок «Не беспокоить» пропускает сам (звонки от всех разрешены), а звонок из Telegram, WhatsApp и
+     * других мессенджеров в Тишине бывает беззвучным. Поэтому, пока звонит мессенджер, звонит и секретарь: на своём
+     * канале «Звонки» (он пробивает режим), мелодией звонка, с экраном звонка и кнопками самого мессенджера
+     * («Ответить», «Отклонить»). Замолкает, когда звонок приняли, отклонили или он кончился, — и через минуту в любом случае.
+     */
+    void watchCall(StatusBarNotification sbn, RankingMap rankingMap) {
+        String key = sbn.getKey(), pkg = sbn.getPackageName();
+        Notification n = sbn.getNotification();
+        if (!incomingCall(n)) {
+            stopRing(this, key); // то же уведомление стало «идёт разговор» — звонок приняли
+            return;
+        }
+        if (!focus(this) || getPackageName().equals(pkg) || phoneApp(this, pkg) || !RINGING.add(key)) return;
+        Boolean passed = null; // пропустил ли его «Не беспокоить» — в журнал: так видно, что было на самом деле
+        try {
+            RankingMap map = rankingMap != null ? rankingMap : getCurrentRanking();
+            Ranking r = new Ranking();
+            if (map != null && map.getRanking(key, r)) passed = r.matchesInterruptionFilter();
+        } catch (Exception ignored) {
+            // нет сведений — звоним всё равно
+        }
+        Core.Journal.line("listener: incoming call in " + pkg + " «" + appLabel(pkg) + "», «Не беспокоить» "
+                + (passed == null ? "—" : passed ? "lets it through" : "holds it") + " — ringing");
+        ring(this, key, pkg, appLabel(pkg), n);
+    }
+
+    /** Входящий звонок: «звонит», а не «идёт разговор». */
+    static boolean incomingCall(Notification n) {
+        if (!Notification.CATEGORY_CALL.equals(n.category)) return false;
+        int type = n.extras.getInt("android.callType", 0); // Notification.CallStyle: 1 — входящий, 2 — разговор, 3 — проверка
+        if (type != 0) return type == 1 || type == 3;
+        return n.fullScreenIntent != null; // без CallStyle: входящий открывает экран звонка, разговор — нет
+    }
+
+    /** Телефон (звонилка): его звонки «Не беспокоить» пропускает сам — второй раз не звоним. */
+    static boolean phoneApp(Context c, String pkg) {
+        if ("com.android.server.telecom".equals(pkg) || "com.android.phone".equals(pkg)) return true;
+        try {
+            TelecomManager tm = c.getSystemService(TelecomManager.class);
+            if (tm == null) return false;
+            if (pkg.equals(tm.getDefaultDialerPackage())) return true;
+            return Build.VERSION.SDK_INT >= 29 && pkg.equals(tm.getSystemDialerPackage());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    static void ring(Context c, String key, String pkg, String app, Notification orig) {
+        ensureChannels(c);
+        Bundle x = orig.extras;
+        CharSequence who = x.getCharSequence(Notification.EXTRA_TITLE);
+        if (Build.VERSION.SDK_INT >= 31) {
+            Parcelable p = x.getParcelable("android.callPerson"); // Notification.CallStyle
+            if (p instanceof Person && ((Person) p).getName() != null) who = ((Person) p).getName();
+        }
+        Notification.Builder b = new Notification.Builder(c, callChannel(c))
+                .setContentTitle(who != null && who.length() > 0 ? who : app)
+                .setContentText("Звонок · " + app)
+                .setSubText(app)
+                .setCategory(Notification.CATEGORY_CALL)
+                .setContentIntent(orig.contentIntent != null ? orig.contentIntent : openApp(c))
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setShowWhen(true)
+                .setTimeoutAfter(RING_MS);
+        if (orig.fullScreenIntent != null) b.setFullScreenIntent(orig.fullScreenIntent, true);
+        Icon large = orig.getLargeIcon();
+        if (large == null) large = appIcon(c, pkg);
+        if (large != null) b.setLargeIcon(large);
+        if (orig.actions != null) for (int i = 0; i < Math.min(3, orig.actions.length); i++) b.addAction(orig.actions[i]);
+        NotificationManager nm = c.getSystemService(NotificationManager.class);
+        Icon small = orig.getSmallIcon();
+        Notification n = null;
+        if (small != null) {
+            try {
+                n = b.setSmallIcon(small).build();
+            } catch (Exception e) {
+                n = null;
+            }
+        }
+        if (n == null) n = b.setSmallIcon(R.drawable.ic_launcher).build();
+        n.flags |= Notification.FLAG_INSISTENT; // мелодия по кругу, пока звонок не кончится
+        try {
+            nm.notify(CALL_TAG, key.hashCode(), n);
+        } catch (Exception e) { // чужой значок не принят — наш
+            Log.w(TAG, "ring", e);
+            n = b.setSmallIcon(R.drawable.ic_launcher).build();
+            n.flags |= Notification.FLAG_INSISTENT;
+            nm.notify(CALL_TAG, key.hashCode(), n);
+        }
+    }
+
+    static void stopRing(Context c, String key) {
+        if (RINGING.remove(key)) c.getSystemService(NotificationManager.class).cancel(CALL_TAG, key.hashCode());
     }
 
     // ---------------- сообщения от секретаря ----------------
@@ -607,28 +770,54 @@ public class Listener extends NotificationListenerService {
         return CH_ALERT + "_" + prefs(c).getInt("alert_ch", 1);
     }
 
+    /** Текущий канал «Звонки». */
+    static String callChannel(Context c) {
+        return CH_CALLS + "_" + prefs(c).getInt("calls_ch", 1);
+    }
+
     static void ensureChannels(Context c) {
         NotificationManager nm = c.getSystemService(NotificationManager.class);
-        String id = alertChannel(c);
+        String alert = bypassing(c, nm, CH_ALERT, "alert_ch", id -> {
+            NotificationChannel ch = new NotificationChannel(id, "Важное", NotificationManager.IMPORTANCE_HIGH);
+            ch.setDescription("Важное от секретаря — со звуком, даже в режиме «Тишина»");
+            ch.enableVibration(true);
+            return ch;
+        });
+        String calls = bypassing(c, nm, CH_CALLS, "calls_ch", id -> {
+            NotificationChannel ch = new NotificationChannel(id, "Звонки", NotificationManager.IMPORTANCE_HIGH);
+            ch.setDescription("Звонки из мессенджеров в режиме «Тишина» — мелодией звонка");
+            ch.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE), new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
+            ch.enableVibration(true);
+            ch.setVibrationPattern(new long[]{0, 1000, 1000});
+            return ch;
+        });
+        for (NotificationChannel old : nm.getNotificationChannels()) // каналы прошлых версий
+            if (!old.getId().equals(alert) && !old.getId().equals(calls)) nm.deleteNotificationChannel(old.getId());
+    }
+
+    /**
+     * Канал, пробивающий «Не беспокоить» (со звуком). Пробивать может, только если создан, когда доступ к режиму уже
+     * был; пересоздать с тем же именем нельзя — Android вернёт старые настройки, поэтому берём новое имя (base_N).
+     */
+    private static String bypassing(Context c, NotificationManager nm, String base, String counter,
+                                    java.util.function.Function<String, NotificationChannel> make) {
+        String id = base + "_" + prefs(c).getInt(counter, 1);
         NotificationChannel ch = nm.getNotificationChannel(id);
-        // Пробивать «Не беспокоить» (со звуком) канал может, только если создан, когда доступ к режиму уже был.
-        // Пересоздать с тем же именем нельзя — Android вернёт старые настройки, поэтому берём новое имя.
         if (ch != null && !ch.canBypassDnd() && nm.isNotificationPolicyAccessGranted()) {
-            int next = prefs(c).getInt("alert_ch", 1) + 1;
-            prefs(c).edit().putInt("alert_ch", next).apply();
+            int next = prefs(c).getInt(counter, 1) + 1;
+            prefs(c).edit().putInt(counter, next).apply();
             nm.deleteNotificationChannel(id);
-            id = alertChannel(c);
+            id = base + "_" + next;
             ch = null;
         }
         if (ch == null) {
-            ch = new NotificationChannel(id, "Важное", NotificationManager.IMPORTANCE_HIGH);
-            ch.setDescription("Важное от секретаря — со звуком, даже в режиме «Тишина»");
+            ch = make.apply(id);
             ch.setBypassDnd(true);
-            ch.enableVibration(true);
             nm.createNotificationChannel(ch);
         }
-        for (NotificationChannel old : nm.getNotificationChannels()) // каналы прошлых версий
-            if (!old.getId().equals(id)) nm.deleteNotificationChannel(old.getId());
+        return id;
     }
 
     /** Кнопка «Проверить звук»: так придёт важное. */

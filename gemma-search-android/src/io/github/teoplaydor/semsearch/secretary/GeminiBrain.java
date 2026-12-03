@@ -20,7 +20,8 @@ import io.github.teoplaydor.semsearch.core.MiniJson;
 /**
  * The secretary's model in the cloud, called from the phone itself — the server version's llm.py: a model is
  * «provider:model» («gemini:gemini-3.1-flash-lite», any OpenAI-compatible API «openai:deepseek/deepseek-v4-flash», or
- * Polza AI «polza:qwen/qwen3.6-35b-a3b@yandex» — the model from that one provider, no other), so it changes by one line
+ * Polza AI «polza:qwen/qwen3.5-9b@polza» — the model from that one provider, no other; «@a,b» — from a, else from b),
+ * so it changes by one line
  * in the settings. Gemini answers as JSON of the asked schema (responseSchema), its thinking set by «thinking» (a
  * number — a budget, a word — a level); busy answers (429, 5xx) tried again; what each call cost counted (Polza says
  * it in rubles itself). A voice message is heard by the audio model (Gemini, or Polza's speech recognition).
@@ -37,10 +38,13 @@ public final class GeminiBrain implements Brain {
      *  in Russia (1.64 ₽ in, 4.91 ₽ out per 1M tokens — a call ≈ 0.002 ₽, 1–3 s, no long thinking). Its window is
      *  32k tokens: a longer prompt goes to the smart model. */
     public static final String POLZA_FAST = "polza:qwen/qwen3.5-9b@polza";
-    /** The smart model — the conversation and drafts: the cheapest Qwen served by Yandex (288 ₽ in, 72 ₽ out per 1M
-     *  tokens; data stays in Russia). It always thinks first (Yandex can't turn it off), so its answers are never cut
-     *  short: no max_tokens. */
-    public static final String POLZA_SMART = "polza:qwen/qwen3.6-35b-a3b@yandex";
+    /** The smart model — the conversation and drafts, and what the fast one fumbled: Gemini 3.1 Flash-Lite from Google
+     *  through Polza (no VPN needed) — Google's cheaper «flex» line first, its usual one when flex is busy (15 ₽ in,
+     *  91 ₽ out per 1M tokens: an answer ≈ 0.02–0.05 ₽ in 1–2 s). The Qwen 35B from Yandex was it until its answers went
+     *  up to 432 ₽ per 1M: it thinks ~2000 tokens before each, ≈ 1 ₽ and 6–10 s. Gemini's data leaves Russia; to keep
+     *  it there — «polza:qwen/qwen3.6-35b-a3b@yandex» in the settings. No max_tokens: a thinking model's answer is never
+     *  cut short. */
+    public static final String POLZA_SMART = "polza:google/gemini-3.1-flash-lite@google-ai-studio/flex,google-ai-studio";
     /** GigaAM v3 on Polza's own servers in Russia: 0.25 ₽ a minute, takes the recorder's AAC as is. */
     public static final String POLZA_AUDIO = "polza:ai-sage/gigaam-v3";
 
@@ -91,6 +95,12 @@ public final class GeminiBrain implements Brain {
     /** Where Gemini is (the tests put a stand-in server here). */
     public volatile String geminiUrl = GEMINI_URL;
     public volatile long retryDelayMs = 2000;
+    /** How long an answer needed right now (in Тишина: show a notification or not) may take, every try included;
+     *  then the rules decide instead — a notification waits seconds, not minutes. */
+    public volatile long urgentBudgetMs = 20_000;
+    static final String NO_TIME = "Нейросеть не успела ответить вовремя";
+    /** The moment the current urgent question must be answered by (null — not urgent: the usual patience). */
+    private final ThreadLocal<Long> deadline = new ThreadLocal<Long>();
 
     public GeminiBrain(Settings settings, Usage usage) {
         this.settings = settings;
@@ -109,7 +119,8 @@ public final class GeminiBrain implements Brain {
     }
 
     /** Polza's «model@provider» → the request's model and its provider block: that provider only, no fallback to
-     *  another (a «model@key=value&…» alias of Polza's own goes as it is). */
+     *  another; «model@a,b» — a first, b when a is busy, nobody else (a «model@key=value&…» alias of Polza's own goes
+     *  as it is). */
     static void polzaModel(String model, Map<String, Object> body) {
         int at = model.indexOf('@');
         String tail = at < 0 ? "" : model.substring(at + 1).trim();
@@ -119,8 +130,11 @@ public final class GeminiBrain implements Brain {
         }
         body.put("model", model.substring(0, at).trim());
         List<Object> only = new ArrayList<Object>();
-        only.add(tail);
-        body.put("provider", map("only", only, "allow_fallbacks", false));
+        for (String p : tail.split(",")) if (!p.trim().isEmpty()) only.add(p.trim());
+        if (only.isEmpty()) return; // «@,» — Polza chooses
+        // one provider — only it; a list — in that order, the next when one is busy, and no one else
+        body.put("provider", only.size() == 1 ? map("only", only, "allow_fallbacks", false)
+                : map("only", only, "order", new ArrayList<Object>(only), "allow_fallbacks", true));
     }
 
     /** JSON Schema → Gemini's responseSchema (types in capitals). */
@@ -209,8 +223,18 @@ public final class GeminiBrain implements Brain {
     }
 
     /** A JSON answer of the schema. The fast model answered not by it (or not JSON) — asked once more, then the smart
-     *  one; too long for the fast model's window — the smart one at once. */
+     *  one; too long for the fast model's window — the smart one at once. Urgent — all of it within urgentBudgetMs. */
     public Map<String, Object> json(boolean smart, boolean urgent, String system, String user, Prompts.Schema schema) throws LlmError {
+        if (!urgent || deadline.get() != null) return json(smart, system, user, schema);
+        deadline.set(System.currentTimeMillis() + urgentBudgetMs);
+        try {
+            return json(smart, system, user, schema);
+        } finally {
+            deadline.remove();
+        }
+    }
+
+    private Map<String, Object> json(boolean smart, String system, String user, Prompts.Schema schema) throws LlmError {
         Config cfg = settings.config();
         String main = smart ? cfg.smartModel : cfg.fastModel;
         boolean escalate = !smart && !cfg.smartModel.equals(cfg.fastModel);
@@ -224,6 +248,12 @@ public final class GeminiBrain implements Brain {
         Map<String, Object> last = null;
         LlmError lastError = null;
         for (int i = 0; i < order.length; i++) {
+            Long dl = deadline.get();
+            if (i > 0 && dl != null && System.currentTimeMillis() >= dl) {
+                Secretary.log("llm: no time left for " + order[i] + " — " + (last != null ? "the answer there is" : "the rules decide"));
+                if (last != null) break;
+                throw new LlmError(NO_TIME + " (" + urgentBudgetMs / 1000 + " с)");
+            }
             Map<String, Object> answer;
             try {
                 answer = json(cfg, order[i], system, user, schema);
@@ -233,6 +263,7 @@ public final class GeminiBrain implements Brain {
                     i = order.length - 2;
                     continue;
                 }
+                if (last != null && String.valueOf(e.getMessage()).startsWith(NO_TIME)) break; // no time to ask again
                 if (!String.valueOf(e.getMessage()).startsWith(NOT_JSON)) throw e;
                 lastError = e;
                 answer = null;
@@ -475,13 +506,21 @@ public final class GeminiBrain implements Brain {
     private Map<String, Object> post(String url, Map<String, Object> body, Map<String, String> headers) throws LlmError {
         long delay = retryDelayMs;
         byte[] payload = MiniJson.write(body).getBytes(SecUtil.UTF8);
+        Long dl = deadline.get();
         for (int attempt = 0; ; attempt++) {
             boolean last = attempt >= 3;
+            int connect = 20_000, wait = 120_000;
+            if (dl != null) { // an urgent question: no longer than its time left
+                long left = dl - System.currentTimeMillis();
+                if (left < 500) throw new LlmError(NO_TIME + " (" + urgentBudgetMs / 1000 + " с)");
+                connect = (int) Math.min(connect, left);
+                wait = (int) Math.min(wait, left);
+            }
             HttpURLConnection c = null;
             try {
                 c = (HttpURLConnection) new URL(url).openConnection();
-                c.setConnectTimeout(20_000);
-                c.setReadTimeout(120_000);
+                c.setConnectTimeout(connect);
+                c.setReadTimeout(wait);
                 c.setRequestMethod("POST");
                 c.setDoOutput(true);
                 c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
@@ -515,11 +554,14 @@ public final class GeminiBrain implements Brain {
                 if (!retryable(code) || last) throw new LlmError("Ошибка нейросети " + code + ": " + msg);
                 Secretary.log("llm: answer " + code + ", again in " + delay / 1000.0 + " s");
             } catch (IOException e) {
-                if (last) throw new LlmError("Нет связи с нейросетью: " + e);
+                if (last || dl != null && System.currentTimeMillis() + delay >= dl)
+                    throw new LlmError((dl != null ? NO_TIME + ": " : "") + "Нет связи с нейросетью: " + e);
                 Secretary.log("llm: network error " + e + ", again in " + delay / 1000.0 + " s");
             } finally {
                 if (c != null) c.disconnect();
             }
+            if (dl != null && System.currentTimeMillis() + delay >= dl)
+                throw new LlmError(NO_TIME + " (" + urgentBudgetMs / 1000 + " с): нейросеть занята");
             try {
                 Thread.sleep(delay);
             } catch (InterruptedException e) {

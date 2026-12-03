@@ -233,7 +233,8 @@ public class MainActivity extends Activity {
     void askKey() {
         LinearLayout box = box();
         EditText key = field(box, "Ключ Polza AI (polza.ai → «Ключи API»). Polza — российский посредник: работает без VPN, "
-                + "оплата в рублях; секретарь думает на Qwen от Яндекса (данные остаются в России), голос — GigaAM. "
+                + "оплата в рублях; простое секретарь решает на Qwen 9B (серверы в России), разговор — на Gemini Flash-Lite, "
+                + "голос — GigaAM. "
                 + "Хранится только на этом телефоне.", core.prefs.getString(Core.K_POLZA_KEY, ""), "pza_…", false);
         new AlertDialog.Builder(this)
                 .setTitle("Ключ Polza")
@@ -294,17 +295,19 @@ public class MainActivity extends Activity {
                 defSmart = io.github.teoplaydor.semsearch.secretary.GeminiBrain.POLZA_SMART;
         LinearLayout box = box();
         android.widget.TextView help = new android.widget.TextView(this);
-        help.setText("По умолчанию простое (сортировка, чаты, банки) — Qwen 9B на серверах Polza в России, копейки за "
-                + "запрос; разговор и черновики — Qwen 35B от Яндекса. «polza:модель@поставщик» — модель через Polza только у "
-                + "этого поставщика (без «@…» — Polza выберет сама); «gemini:…» — Gemini по своему ключу (нужен VPN); "
-                + "«openai:…» — любой OpenAI-совместимый API.");
+        help.setText("По умолчанию простое (сортировка, чаты, банки) — Qwen 9B на серверах Polza в России, ≈0,002 ₽ за "
+                + "запрос; разговор и черновики — Gemini 3.1 Flash-Lite от Google через Polza, ≈0,03 ₽ за ответ (данные "
+                + "уходят за границу; оставить их в России — «" + Core.QWEN_35B + "», но это ≈1 ₽ за ответ). "
+                + "«polza:модель@поставщик» — модель через Polza только у этого поставщика, «@a,b» — у a, а если занят — у b "
+                + "(без «@…» — Polza выберет сама); «gemini:…» — Gemini по своему ключу (нужен VPN); «openai:…» — любой "
+                + "OpenAI-совместимый API.");
         box.addView(help);
         EditText fast = field(box, "Быстрая — сортировка уведомлений, разбор чатов, банки, проверка дел", g.fastModel, defFast, false);
         EditText smart = field(box, "Умная — разговор с тобой и черновики (и чаты длиннее, чем влезает в быструю)",
                 g.smartModel, defSmart, false);
         EditText audio = field(box, "Голос — распознавание голосовых", g.audioModel,
                 io.github.teoplaydor.semsearch.secretary.GeminiBrain.POLZA_AUDIO, false);
-        EditText think = field(box, "Размышления: пусто — как решит модель; low / medium / high (Яндекс понимает только их); "
+        EditText think = field(box, "Размышления: пусто — как решит модель; low / medium / high (через Polza — только они); "
                 + "для Gemini — ещё число (бюджет)", g.thinking, "", false);
         EditText purl = field(box, "Адрес Polza AI", g.polzaUrl, io.github.teoplaydor.semsearch.secretary.GeminiBrain.POLZA_URL, false);
         EditText gkey = field(box, "Ключ Gemini — для «gemini:…» моделей, если нужны", g.geminiKey, "AIza…", false);
@@ -332,7 +335,7 @@ public class MainActivity extends Activity {
                 .setNeutralButton("По умолчанию", (d, w) -> {
                     core.prefs.edit().remove(Core.K_FAST).remove(Core.K_SMART).remove(Core.K_AUDIO).remove(Core.K_THINK)
                             .remove(Core.K_POLZA_URL).apply();
-                    toast("Модели по умолчанию: простое — Qwen 9B, разговор — Qwen 35B от Яндекса, голос — GigaAM");
+                    toast("Модели по умолчанию: простое — Qwen 9B, разговор — Gemini Flash-Lite, голос — GigaAM");
                 })
                 .show();
     }

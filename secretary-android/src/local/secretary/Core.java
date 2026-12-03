@@ -57,9 +57,10 @@ import io.github.teoplaydor.semsearch.secretary.Sql;
 
 /**
  * Секретарь целиком на телефоне — то, что раньше делал сервер: разбор уведомлений и чатов, «Тишина», дела и
- * «Сделал?», расходы, сводки и напоминания, разговор с владельцем. Нейросеть — Qwen от Яндекса через Polza AI прямо с
- * телефона по ключу из настроек (из России без VPN; голос — GigaAM там же); можно и Gemini или любой OpenAI-совместимый
- * API — модели как в config.toml: быстрая для сортировки, умная для разговора и черновиков, голос.
+ * «Сделал?», расходы, сводки и напоминания, разговор с владельцем. Нейросеть — через Polza AI прямо с телефона по ключу
+ * из настроек (из России без VPN): простое — Qwen 9B, разговор — Gemini Flash-Lite, голос — GigaAM; можно и Gemini по
+ * своему ключу или любой OpenAI-совместимый API — модели как в config.toml: быстрая для сортировки, умная для разговора
+ * и черновиков, голос.
  * База — та же схема SQLite, что у сервера. Циклы сервера (чаты каждые 20 с, расписание каждые 30 с) крутятся, пока
  * живёт служба уведомлений или открыт чат, а напоминания и сводки ещё и точным будильником — даже во сне телефона.
  */
@@ -111,10 +112,14 @@ final class Core {
 
     /** 2.13: всё на Qwen через Polza — модели Gemini, вписанные раньше, уступают место новым по умолчанию
      *  (ключ Gemini остаётся: вернуть — «Модели»). 2.14: простое — на Qwen 9B, большая Qwen от Яндекса — для
-     *  разговора; сохранённая в 2.13 большая модель на месте быстрой уступает место 9B. */
+     *  разговора; сохранённая в 2.13 большая модель на месте быстрой уступает место 9B. 2.15: Яндекс поднял цену
+     *  ответа большой Qwen в 6 раз (≈1 ₽ за ответ) — разговор переходит на Gemini Flash-Lite через Polza. */
+    /** Умная модель 2.13–2.14: Qwen 35B от Яндекса. */
+    static final String QWEN_35B = "polza:qwen/qwen3.6-35b-a3b@yandex";
+
     void migratePrefs() {
         int v = prefs.getInt(K_MODELS_V, 0);
-        if (v >= 3) return;
+        if (v >= 4) return;
         android.content.SharedPreferences.Editor e = prefs.edit();
         if (v < 2) {
             for (String k : new String[]{K_FAST, K_SMART, K_AUDIO})
@@ -124,11 +129,15 @@ final class Core {
                 }
             if (prefs.getString(K_THINK, "").matches("\\d+")) e.remove(K_THINK); // бюджет Gemini; Яндекс его не примет
         }
-        if (GeminiBrain.POLZA_SMART.equals(prefs.getString(K_FAST, ""))) {
+        if (QWEN_35B.equals(prefs.getString(K_FAST, ""))) {
             Journal.line("settings: fast model → " + GeminiBrain.POLZA_FAST);
             e.remove(K_FAST);
         }
-        e.putInt(K_MODELS_V, 3).apply();
+        if (QWEN_35B.equals(prefs.getString(K_SMART, ""))) {
+            Journal.line("settings: smart model → " + GeminiBrain.POLZA_SMART);
+            e.remove(K_SMART);
+        }
+        e.putInt(K_MODELS_V, 4).apply();
     }
 
     /** Чей ключ нужен моделям из настроек: «Polza», «Gemini» или null — всё есть. */

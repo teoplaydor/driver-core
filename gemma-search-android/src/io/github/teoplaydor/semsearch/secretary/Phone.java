@@ -323,11 +323,15 @@ public final class Phone {
             for (int i = 0; i < undecided.size(); i++) {
                 @SuppressWarnings("unchecked") List<Msg> msgs = (List<Msg>) undecided.get(i)[2];
                 Msg m0 = msgs.get(0);
-                String group = m0.isGroup ? " (групповой чат)" : "";
+                @SuppressWarnings("unchecked") Map<String, Object> item = (Map<String, Object>) undecided.get(i)[1];
+                // what it is, said outright: a person in a chat or an app about itself (the model told them apart worse)
+                boolean chat = SecUtil.truthy(item.get("messages"));
+                String kind = !chat ? "уведомление приложения" : m0.isGroup ? "групповой чат" : "личный чат";
                 List<String> lines = new ArrayList<String>();
                 for (Msg m : msgs.subList(Math.max(0, msgs.size() - 3), msgs.size()))
-                    lines.add("   " + m.sender + ": " + head(m.fullText(), 300));
-                listing.add("[" + i + "] " + m0.app + " · " + m0.chat + group + "\n" + SecUtil.join("\n", lines));
+                    lines.add("   " + (chat ? m.sender + ": " + head(m.fullText(), 300)
+                            : head(m.title.equals(m.chat) ? m.text : m.fullText(), 300))); // the title is in the head already
+                listing.add("[" + i + "] " + m0.app + " · " + m0.chat + " — " + kind + "\n" + SecUtil.join("\n", lines));
             }
             Map<Integer, String> levels = new HashMap<Integer, String>();
             try {

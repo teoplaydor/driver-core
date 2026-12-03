@@ -7,6 +7,8 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- Режим «Тишина»: включать «Не беспокоить», чтобы со звуком приходило только важное. -->
     <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
+    <!-- Звонок из мессенджера в «Тишине»: секретарь звонит сам и открывает экран звонка, как телефон. -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <!-- Чтобы показывать названия приложений («WhatsApp»), а не только пакеты. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <!-- Напоминания и сводки вовремя, даже когда телефон спит (раньше их присылал сервер). -->

@@ -6,7 +6,13 @@ import android.app.AlarmManager;
 import android.app.AlertDialog;
 import android.app.Application;
 import android.app.Notification;
+import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Intent;
+import android.media.AudioAttributes;
+import android.service.notification.NotificationListenerService;
+import android.telecom.TelecomManager;
 import android.content.Context;
 import android.net.Uri;
 import android.os.Bundle;
@@ -123,9 +129,10 @@ public class AppTest {
         snm.setNotificationPolicyAccessGranted(true);
 
         // the previous version's Gemini models and key: the models give way to Qwen via Polza, the key stays
-        // (and 2.13's big Qwen saved as the fast model gives way to the 9B)
+        // (2.13's big Qwen saved as the fast model gives way to the 9B; 2.14's — as the smart one — to Gemini via Polza)
         Listener.prefs(app).edit().putString(Core.K_AUDIO, "gemini:gemini-3.1-flash-lite").putString(Core.K_KEY, "AIza-old")
-                .putString(Core.K_THINK, "512").putString(Core.K_FAST, "polza:qwen/qwen3.6-35b-a3b@yandex").apply();
+                .putString(Core.K_THINK, "512").putString(Core.K_FAST, "polza:qwen/qwen3.6-35b-a3b@yandex")
+                .putString(Core.K_SMART, "polza:qwen/qwen3.6-35b-a3b@yandex").apply();
         // first start: no Polza key — asked for it
         MainActivity a = Robolectric.buildActivity(MainActivity.class).setup().get();
         AlertDialog d = ShadowAlertDialog.getLatestAlertDialog();
@@ -134,7 +141,7 @@ public class AppTest {
         Core core = Core.instance();
         assertNotNull(core);
         assertEquals("polza:qwen/qwen3.5-9b@polza", core.geminiConfig().fastModel);
-        assertEquals("polza:qwen/qwen3.6-35b-a3b@yandex", core.geminiConfig().smartModel);
+        assertEquals("polza:google/gemini-3.1-flash-lite@google-ai-studio/flex,google-ai-studio", core.geminiConfig().smartModel);
         assertEquals("polza:ai-sage/gigaam-v3", core.geminiConfig().audioModel);
         assertEquals("AIza-old", core.geminiConfig().geminiKey);
         assertEquals("", core.geminiConfig().thinking);
@@ -158,8 +165,9 @@ public class AppTest {
         assertTrue(r, r.contains("\"ok\":true"));
         waitFor("Qwen's answer in the chat", () -> core.sec.db.chatTail(5).stream().anyMatch(m -> m.text("html").contains("Завтра свободно.")));
         String q = asked.get(asked.size() - 1);
-        assertTrue("the conversation: Qwen 35B from Yandex only, via Polza: " + q.substring(0, 200), q.startsWith("/api/v1/chat/completions ")
-                && q.contains("\"model\":\"qwen/qwen3.6-35b-a3b\"") && q.contains("\"provider\":{\"only\":[\"yandex\"],\"allow_fallbacks\":false}")
+        assertTrue("the conversation: Gemini Flash-Lite via Polza, Google's flex line first: " + q.substring(0, 300),
+                q.startsWith("/api/v1/chat/completions ") && q.contains("\"model\":\"google/gemini-3.1-flash-lite\"")
+                && q.contains("\"provider\":{\"only\":[\"google-ai-studio/flex\",\"google-ai-studio\"],\"order\":[\"google-ai-studio/flex\",\"google-ai-studio\"],\"allow_fallbacks\":true}")
                 && !q.contains("response_format"));
         assertTrue("the context and the owner's profile sent", q.contains("Расписание на 7 дней") && q.contains("Работаю менеджером."));
         assertTrue(core.sec.db.chatTail(5).stream().anyMatch(m -> m.text("html").contains("Напомню")));
@@ -201,7 +209,52 @@ public class AppTest {
         assertTrue("the fast model (Qwen 9B) filtered it", asked.stream().anyMatch(x -> x.startsWith("/api/v1/chat/completions ")
                 && x.contains("Олег") && x.contains("фильтр уведомлений") && x.contains("\"model\":\"qwen/qwen3.5-9b\"")
                 && x.contains("\"only\":[\"polza\"]")));
+
+        // a call from a messenger in «Тишина»: the secretary rings too — the ringtone, the call screen, the messenger's buttons
+        PendingIntent screen = PendingIntent.getActivity(app, 2, new Intent("call.screen"), PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent answer = PendingIntent.getActivity(app, 3, new Intent("call.answer"), PendingIntent.FLAG_IMMUTABLE);
+        Notification call = new Notification.Builder(app, "x").setContentTitle("Анна").setContentText("Входящий звонок")
+                .setSmallIcon(android.R.drawable.sym_def_app_icon).setCategory(Notification.CATEGORY_CALL).setOngoing(true)
+                .setFullScreenIntent(screen, true)
+                .addAction(new Notification.Action.Builder(null, "Ответить", answer).build())
+                .addAction(new Notification.Action.Builder(null, "Отклонить", answer).build()).build();
+        StatusBarNotification callSbn = new StatusBarNotification("org.telegram.messenger", "org.telegram.messenger", 9, null,
+                10123, 0, call, Process.myUserHandle(), null, System.currentTimeMillis());
+        l.onNotificationPosted(callSbn);
+        Notification ring = titled(snm, "Анна");
+        assertNotNull("a messenger's call rings in Тишина", ring);
+        assertTrue("insistent, a call, its screen and buttons", (ring.flags & Notification.FLAG_INSISTENT) != 0
+                && Notification.CATEGORY_CALL.equals(ring.category) && ring.fullScreenIntent == screen
+                && ring.actions.length == 2 && "Ответить".equals(ring.actions[0].title.toString())
+                && String.valueOf(ring.extras.getCharSequence(Notification.EXTRA_TEXT)).startsWith("Звонок · "));
+        assertEquals(Listener.callChannel(app), ring.getChannelId());
+        int shown = snm.size();
+        l.onNotificationPosted(callSbn); // the messenger updates its call notification — still one ring, not restarted
+        assertEquals(shown, snm.size());
+        assertSame("not posted again", ring, titled(snm, "Анна"));
+        NotificationChannel calls = nm.getNotificationChannel(Listener.callChannel(app));
+        assertTrue("the «Звонки» channel: through «Не беспокоить», the ringtone",
+                calls.canBypassDnd() && calls.getAudioAttributes().getUsage() == AudioAttributes.USAGE_NOTIFICATION_RINGTONE
+                        && nm.getNotificationChannel(Listener.alertChannel(app)) != null);
+        // answered: the same notification turns into «идёт разговор» — the ringing stops
+        Notification talk = new Notification.Builder(app, "x").setContentTitle("Анна").setContentText("Идёт разговор")
+                .setSmallIcon(android.R.drawable.sym_def_app_icon).setCategory(Notification.CATEGORY_CALL).setOngoing(true).build();
+        l.onNotificationPosted(new StatusBarNotification("org.telegram.messenger", "org.telegram.messenger", 9, null,
+                10123, 0, talk, Process.myUserHandle(), null, System.currentTimeMillis()));
+        assertNull("answered — silent", titled(snm, "Анна"));
+        // rings again; declined or missed (the notification gone) — silent
+        l.onNotificationPosted(callSbn);
+        assertNotNull(titled(snm, "Анна"));
+        l.onNotificationRemoved(callSbn, null, NotificationListenerService.REASON_APP_CANCEL);
+        assertNull("the call over — silent", titled(snm, "Анна"));
+        // the phone's own calls «Не беспокоить» lets through itself — not a second ring
+        Shadows.shadowOf(app.getSystemService(TelecomManager.class)).setDefaultDialerPackage("com.google.android.dialer");
+        l.onNotificationPosted(new StatusBarNotification("com.google.android.dialer", "com.google.android.dialer", 9, null,
+                10123, 0, call, Process.myUserHandle(), null, System.currentTimeMillis()));
+        assertNull("the phone's call — not rung twice", titled(snm, "Анна"));
         assertNotNull(Listener.setFocus(app, false));
+        l.onNotificationPosted(callSbn);
+        assertNull("no Тишина — the messenger rings itself", titled(snm, "Анна"));
 
         // «Сделал?» at unlock
         long task = core.sec.tasks.add("Забрать посылку", null)[0];
@@ -219,7 +272,7 @@ public class AppTest {
 
         // «Нейросеть»: Qwen's calls with their cost in rubles, as Polza said it
         String usage = core.api.handle("/api/view?name=usage", null).json;
-        assertTrue(usage, usage.contains("qwen/qwen3.6-35b-a3b@yandex") && usage.contains(" ₽") && !usage.contains("$")
+        assertTrue(usage, usage.contains("google/gemini-3.1-flash-lite@google-ai-studio/flex,google-ai-studio") && usage.contains(" ₽") && !usage.contains("$")
                 && usage.contains("ai-sage/gigaam-v3"));
         l.onDestroy();
         server.stop(0);

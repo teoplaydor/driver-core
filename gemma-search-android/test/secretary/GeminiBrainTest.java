@@ -34,6 +34,8 @@ public class GeminiBrainTest {
 
     /** Prepared answers: [status, body]. What came: [path, headers line, body]. */
     static final LinkedList<Object[]> answers = new LinkedList<Object[]>();
+    /** The smart model of 2.13–2.14: Qwen 35B from Yandex only. */
+    static final String QWEN_35B = "polza:qwen/qwen3.6-35b-a3b@yandex";
     static final List<String[]> got = new ArrayList<String[]>();
 
     public static void main(String[] a) throws Exception {
@@ -58,6 +60,7 @@ public class GeminiBrainTest {
                     synchronized (answers) {
                         r = answers.isEmpty() ? new Object[]{500, "{}"} : answers.removeFirst();
                     }
+                    if (r.length > 2) Thread.sleep((Integer) r[2]); // a slow answer
                     byte[] out = ((String) r[1]).getBytes(StandardCharsets.UTF_8);
                     ex.getResponseHeaders().add("Content-Type", "application/json");
                     ex.sendResponseHeaders((Integer) r[0], out.length);
@@ -73,9 +76,10 @@ public class GeminiBrainTest {
         String base = "http://127.0.0.1:" + server.getAddress().getPort();
 
         final GeminiBrain.Config cfg = new GeminiBrain.Config();
-        ok(cfg.fastModel.equals("polza:qwen/qwen3.5-9b@polza") && cfg.smartModel.equals("polza:qwen/qwen3.6-35b-a3b@yandex")
+        ok(cfg.fastModel.equals("polza:qwen/qwen3.5-9b@polza")
+                        && cfg.smartModel.equals("polza:google/gemini-3.1-flash-lite@google-ai-studio/flex,google-ai-studio")
                         && cfg.audioModel.equals("polza:ai-sage/gigaam-v3") && cfg.polzaUrl.equals("https://polza.ai/api/v1"),
-                "by default via Polza: Qwen 9B for simple tasks, Qwen 35B from Yandex for the conversation, GigaAM for voice");
+                "by default via Polza: Qwen 9B for simple tasks, Gemini Flash-Lite for the conversation, GigaAM for voice");
         cfg.geminiKey = "test-key";
         cfg.fastModel = "gemini:gemini-3.1-flash-lite";
         cfg.smartModel = "gemini:gemini-3.8-flash";
@@ -213,8 +217,8 @@ public class GeminiBrainTest {
                 && GeminiBrain.estimateCost("local", 1, 1) == null, "the cost estimate (USD per million tokens)");
 
         // Polza AI: Qwen from Yandex only — the provider block, no fallback; the thinking left out; rubles as said
-        cfg.fastModel = GeminiBrain.POLZA_SMART;
-        cfg.smartModel = GeminiBrain.POLZA_SMART;
+        cfg.fastModel = QWEN_35B;
+        cfg.smartModel = QWEN_35B;
         cfg.audioModel = GeminiBrain.POLZA_AUDIO;
         cfg.polzaUrl = base + "/polza/v1/";
         try {
@@ -297,10 +301,16 @@ public class GeminiBrainTest {
                 + "\"This model's maximum context length is 32768 tokens. However, your prompt contains at least 32769 input tokens\"}}}"});
         answers.add(new Object[]{200, "{\"choices\":[{\"message\":{\"content\":\"{\\\"items\\\": [{\\\"i\\\": 0, \\\"level\\\": \\\"urgent\\\"}]}\"}}]}"});
         r = g.json(false, true, "s", "очень длинный чат", Prompts.QUICK_SCHEMA);
+        pb = MiniJson.obj(MiniJson.parse(got.get(before + 1)[2]));
+        prov = MiniJson.obj(pb.get("provider"));
         ok(got.size() == before + 2 && "qwen/qwen3.5-9b".equals(MiniJson.obj(MiniJson.parse(got.get(before)[2])).get("model"))
-                        && "qwen/qwen3.6-35b-a3b".equals(MiniJson.obj(MiniJson.parse(got.get(before + 1)[2])).get("model"))
+                        && "google/gemini-3.1-flash-lite".equals(pb.get("model"))
                         && "urgent".equals(MiniJson.obj(MiniJson.arr(r.get("items")).get(0)).get("level")),
                 "too long for the 9B — the smart model read it");
+        ok("[\"google-ai-studio/flex\",\"google-ai-studio\"]".equals(MiniJson.write(prov.get("only")))
+                        && "[\"google-ai-studio/flex\",\"google-ai-studio\"]".equals(MiniJson.write(prov.get("order")))
+                        && Boolean.TRUE.equals(prov.get("allow_fallbacks")),
+                "«@a,b» — Google's flex line first, its usual one when flex is busy, nobody else: " + MiniJson.write(prov));
         // the 9B's slips: its data wrapped in the schema — unwrapped, no second call; a bare schema twice — the smart one
         String finData = "{\\\"is_transaction\\\": true, \\\"direction\\\": \\\"expense\\\", \\\"amount\\\": 1250, "
                 + "\\\"currency\\\": \\\"RUB\\\", \\\"merchant\\\": \\\"ПЯТЁРОЧКА\\\", \\\"category\\\": \\\"Продукты\\\", \\\"card\\\": \\\"4512\\\"}";
@@ -317,7 +327,7 @@ public class GeminiBrainTest {
         answers.add(new Object[]{200, "{\"choices\":[{\"message\":{\"content\":\"{\\\"items\\\": [{\\\"i\\\": 0, \\\"level\\\": \\\"junk\\\"}]}\"}}]}"});
         r = g.json(false, true, "s", "u", Prompts.QUICK_SCHEMA);
         ok(got.size() == before + 4 && "qwen/qwen3.5-9b".equals(MiniJson.obj(MiniJson.parse(got.get(before + 2)[2])).get("model"))
-                        && "qwen/qwen3.6-35b-a3b".equals(MiniJson.obj(MiniJson.parse(got.get(before + 3)[2])).get("model"))
+                        && "google/gemini-3.1-flash-lite".equals(MiniJson.obj(MiniJson.parse(got.get(before + 3)[2])).get("model"))
                         && "junk".equals(MiniJson.obj(MiniJson.arr(r.get("items")).get(0)).get("level")),
                 "a bare schema, then not JSON from the 9B — the smart model answered");
         before = got.size();
@@ -341,6 +351,33 @@ public class GeminiBrainTest {
         } catch (LlmError e) {
             ok(got.size() == before + 1, "another 400 — an error, not sent to the smart model");
         }
+
+        // an urgent question (Тишина) has a time budget: a slow model — the rules decide, not minutes of waiting
+        g.urgentBudgetMs = 1500;
+        String quick = "{\"choices\":[{\"message\":{\"content\":\"{\\\"items\\\": [{\\\"i\\\": 0, \\\"level\\\": \\\"urgent\\\"}]}\"}}]}";
+        answers.add(new Object[]{200, quick, 3000});
+        long t0 = System.currentTimeMillis();
+        try {
+            g.json(false, true, "s", "u", Prompts.QUICK_SCHEMA);
+            ok(false, "too slow for an urgent question is an error");
+        } catch (LlmError e) {
+            long took = System.currentTimeMillis() - t0;
+            ok(e.getMessage().startsWith("Нейросеть не успела ответить вовремя") && took < 2800,
+                    "urgent: no answer in its time — given up in " + took + " ms: «" + e.getMessage() + "»");
+        }
+        Thread.sleep(1700); // the stand-in done with that answer
+        answers.add(new Object[]{200, quick, 1800});
+        r = g.json(false, false, "s", "u", Prompts.QUICK_SCHEMA);
+        ok("urgent".equals(MiniJson.obj(MiniJson.arr(r.get("items")).get(0)).get("level")), "not urgent: the usual patience");
+        before = got.size();
+        answers.add(new Object[]{200, "{\"choices\":[{\"message\":{\"content\":\"{\\\"reply\\\": \\\"?\\\"}\"}}]}", 1200});
+        r = g.json(false, true, "s", "u", Prompts.QUICK_SCHEMA);
+        ok(got.size() == before + 1 && "?".equals(r.get("reply")),
+                "urgent: a wrong answer and no time left — not asked again, the caller decides by what there is");
+        answers.add(new Object[]{200, quick});
+        r = g.json(false, true, "s", "u", Prompts.QUICK_SCHEMA);
+        ok("urgent".equals(MiniJson.obj(MiniJson.arr(r.get("items")).get(0)).get("level")), "urgent and quick — answered");
+        g.urgentBudgetMs = 20_000;
 
         // the balance for the settings check; a refusal — not known, no error
         answers.add(new Object[]{200, "{\"amount\":\"924.83409882\",\"available\":\"924.83409882\",\"reservedAmount\":\"0.00000000\"}"});
